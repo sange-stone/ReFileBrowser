@@ -13,12 +13,17 @@ internal static class Program
         if (args.Length == 1 && args[0] == "--unregister") return Integration.Unregister();
 
         // 已有常驻进程时：不加载 WinForms，直接把命令行转发过去就退出
-        using var mutex = new Mutex(true, @"Local\ReFileBrowser.SingleInstance", out bool owner);
-        if (!owner) return Forward(args) ? 0 : 1;
-
-        RunApp(args);
-        GC.KeepAlive(mutex);
-        return 0;
+        Mutex mutex;
+        bool owner;
+        try { mutex = new Mutex(true, @"Local\ReFileBrowser.SingleInstance", out owner); }
+        catch (UnauthorizedAccessException) { return Forward(args) ? 0 : 1; }
+        using (mutex)
+        {
+            if (!owner) return Forward(args) ? 0 : 1;
+            RunApp(args);
+            GC.KeepAlive(mutex);
+            return 0;
+        }
     }
 
     private static bool Forward(string[] args)
@@ -54,12 +59,28 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.SetDefaultFont(new Font("Microsoft YaHei UI", 9f));
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => WriteCrashLog("UIThread", e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => WriteCrashLog("AppDomain", e.ExceptionObject as Exception);
         Store.Load();
         var host = new AppHost(args);
-        // 启动后顺手修正任务栏固定项（指向旧路径的话），放到空闲时做，不占用首次显示的时间
+        // 启动后顺手修正任务栏固定项（指向旧路径的话）并补齐 HKCU 文件夹动词，放到空闲时做，不占用首次显示的时间
         var fixPins = new System.Windows.Forms.Timer { Interval = 3000 };
-        fixPins.Tick += (_, _) => { fixPins.Dispose(); AppId.FixPinnedShortcuts(); };
+        fixPins.Tick += (_, _) => { fixPins.Dispose(); AppId.FixPinnedShortcuts(); Integration.EnsureUserVerbs(); };
         fixPins.Start();
         Application.Run(host);
+    }
+
+    private static void WriteCrashLog(string source, Exception ex)
+    {
+        try
+        {
+            Directory.CreateDirectory(Store.Dir);
+            string path = Path.Combine(Store.Dir, "crash.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024)
+                File.WriteAllText(path, string.Empty);
+            File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] ({source}) {ex}\r\n\r\n");
+        }
+        catch { }
     }
 }

@@ -116,4 +116,65 @@ public static class AppId
         }
         finally { Marshal.ReleaseComObject(link); }
     }
+
+    /// <summary>若 lnkPath 是指向有效文件夹（非文件、非压缩包、非失效路径）的 .lnk 快捷方式，返回目标文件夹 PIDL；否则返回 null。</summary>
+    public static Pidl ResolveFolderShortcut(string lnkPath)
+    {
+        if (string.IsNullOrEmpty(lnkPath) || !lnkPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || !File.Exists(lnkPath))
+            return null;
+        IShellLinkW link = null;
+        IntPtr rawPidl = IntPtr.Zero;
+        try
+        {
+            link = (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_ShellLink));
+            ((IPersistFile)link).Load(lnkPath, 0 /* STGM_READ */);
+
+            Pidl target = null;
+            try
+            {
+                link.GetIDList(out rawPidl);
+                if (rawPidl != IntPtr.Zero) target = Pidl.CloneOf(rawPidl);
+            }
+            catch (COMException) { }
+
+            if (target == null)
+            {
+                IntPtr buf = Marshal.AllocCoTaskMem(2 * 1024);
+                try
+                {
+                    link.GetPath(buf, 1024, IntPtr.Zero, 0);
+                    string path = Marshal.PtrToStringUni(buf);
+                    if (!string.IsNullOrWhiteSpace(path))
+                        target = Pidl.Parse(Environment.ExpandEnvironmentVariables(path));
+                }
+                finally { Marshal.FreeCoTaskMem(buf); }
+            }
+            if (target == null) return null;
+
+            var fi = new SHFILEINFO { dwAttributes = Win32.SFGAO_FOLDER | Win32.SFGAO_STREAM };
+            Win32.SHGetFileInfoPidl(target.Ptr, 0, ref fi, (uint)Marshal.SizeOf<SHFILEINFO>(),
+                Win32.SHGFI_PIDL | Win32.SHGFI_ATTRIBUTES | Win32.SHGFI_ATTR_SPECIFIED);
+            bool isFolder = (fi.dwAttributes & Win32.SFGAO_FOLDER) != 0 && (fi.dwAttributes & Win32.SFGAO_STREAM) == 0;
+            if (!isFolder) { target.Dispose(); return null; }
+
+            // 本地路径若已失效则交回系统快捷方式解析（支持断链修复提示）；UNC 网络路径跳过同步 Exists 避免离线卡死 UI
+            string fs = target.FileSystemPath;
+            if (!string.IsNullOrEmpty(fs) && !fs.StartsWith(@"\\", StringComparison.Ordinal) && !Directory.Exists(fs))
+            {
+                target.Dispose();
+                return null;
+            }
+
+            return target;
+        }
+        catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (rawPidl != IntPtr.Zero) Win32.ILFree(rawPidl);
+            if (link != null) Marshal.ReleaseComObject(link);
+        }
+    }
 }

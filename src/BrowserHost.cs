@@ -25,7 +25,7 @@ internal sealed class BrowserSink : IExplorerBrowserEvents, IOleServiceProvider,
 
     // 返回失败码就取消这次导航（IExplorerBrowserEvents::OnNavigationPending 的约定）
     public int OnNavigationPending(IntPtr pidlFolder) => _host.HandleNavigationPending(pidlFolder) ? S_OK : unchecked((int)0x80004004) /* E_ABORT */;
-    public int OnViewCreated(IntPtr psv) => S_OK;
+    public int OnViewCreated(IntPtr psv) { _host.HandleViewCreated(psv); return S_OK; }
     public int OnNavigationComplete(IntPtr pidlFolder) { _host.HandleNavigated(pidlFolder); return S_OK; }
     public int OnNavigationFailed(IntPtr pidlFolder) { _host.HandleNavigateFailed(pidlFolder); return S_OK; }
 
@@ -93,6 +93,9 @@ public sealed class BrowserHost : Control
     public Pidl Current { get; private set; }
     public string Title { get; private set; } = "";
     public Bitmap Icon { get; private set; }
+    public string SearchBaseLocation { get; set; }
+    public string SearchBaseName { get; set; }
+    public string SearchQuery { get; set; }
 
     public event EventHandler Navigated;
 
@@ -118,15 +121,9 @@ public sealed class BrowserHost : Control
         ((IObjectWithSite)_eb).SetSite(_sink);
 
         var rc = BrowserRect();
-        // FWF_NOHEADERINALLVIEWS：只在详细信息视图显示列头（360 和资源管理器都是这样）
-        var fs = new FOLDERSETTINGS { ViewMode = -1, fFlags = 0x01000000 };
-        IntPtr pfs = Marshal.AllocHGlobal(Marshal.SizeOf<FOLDERSETTINGS>());
-        try
-        {
-            Marshal.StructureToPtr(fs, pfs, false);
-            Marshal.ThrowExceptionForHR(_eb.Initialize(Handle, ref rc, pfs));
-        }
-        finally { Marshal.FreeHGlobal(pfs); }
+        // pfs 传 NULL，让 ExplorerBrowser 完全按 PropertyBag 原生加载视图；
+        // FWF_NOHEADERINALLVIEWS 和记住的视图都在 OnViewCreated（视图显示前）直接应用，避免先闪默认视图再跳变。
+        Marshal.ThrowExceptionForHR(_eb.Initialize(Handle, ref rc, IntPtr.Zero));
 
         _eb.SetOptions(EBO_SHOWFRAMES | EBO_NOTRAVELLOG | EBO_ALWAYSNAVIGATE);
         // 不设 property bag 的话 ExplorerBrowser 不保存每个文件夹的查看方式，每次打开都是默认视图。
@@ -138,7 +135,8 @@ public sealed class BrowserHost : Control
 
         var start = _pendingStart ?? Pidl.ThisPC();
         _pendingStart = null;
-        Navigate(start);
+        try { Navigate(start); }
+        finally { start?.Dispose(); }
     }
 
     protected override void OnResize(EventArgs e)
@@ -229,9 +227,46 @@ public sealed class BrowserHost : Control
             BeginInvoke(() => HandOff(target));
             return false;
         }
-        target?.Dispose();
+        _navTarget?.Dispose();
+        _navTarget = target;
+        _viewAppliedInCreated = false;
         NavigationPending?.Invoke(this, EventArgs.Empty);
         return true;
+    }
+
+    /// <summary>
+    /// 视图窗口刚创建、尚未 ShowWindow 上屏前调用（IExplorerBrowserEvents::OnViewCreated）。
+    /// 在这里原生套用 FWF_NOHEADERINALLVIEWS 与记忆视图，第一帧直接就是目标视图，不会先闪默认详细信息。
+    /// </summary>
+    internal void HandleViewCreated(IntPtr psv)
+    {
+        if (psv == IntPtr.Zero) return;
+        var iid = Guids.IID_IFolderView2;
+        if (Marshal.QueryInterface(psv, in iid, out var pfv) < 0 || pfv == IntPtr.Zero) return;
+        IFolderView2 fv = null;
+        try
+        {
+            fv = (IFolderView2)Marshal.GetObjectForIUnknown(pfv);
+            // FWF_NOHEADERINALLVIEWS：只在详细信息视图显示列头（360 和资源管理器都是这样）
+            fv.SetCurrentFolderFlags(0x01000000, 0x01000000);
+            var saved = FolderViews.Get(_navTarget);
+            if (saved != null)
+            {
+                var live = GetViewState(fv);
+                if (live == null || !ViewMatches(saved, live))
+                {
+                    Log.W($"pre-apply view mode={saved.Mode} size={saved.Size} (was {live?.Mode}/{live?.Size})");
+                    ApplyViewState(fv, saved);
+                    _viewAppliedInCreated = true;
+                }
+            }
+        }
+        catch (COMException) { }
+        finally
+        {
+            if (fv != null) Marshal.ReleaseComObject(fv);
+            Marshal.Release(pfv);
+        }
     }
 
     private void HandOff(Pidl target)
@@ -256,12 +291,22 @@ public sealed class BrowserHost : Control
             // Item 返回相对当前文件夹的子 ID，拼上当前文件夹就是绝对 ID
             full = Win32.ILCombine(Current.Ptr, child);
             if (full == IntPtr.Zero) return false;
-            var fi = new SHFILEINFO { dwAttributes = Win32.SFGAO_FOLDER | Win32.SFGAO_STREAM };
-            Win32.SHGetFileInfoPidl(full, 0, ref fi, (uint)Marshal.SizeOf<SHFILEINFO>(), Win32.SHGFI_PIDL | Win32.SHGFI_ATTRIBUTES);
-            bool folder = (fi.dwAttributes & Win32.SFGAO_FOLDER) != 0 && (fi.dwAttributes & Win32.SFGAO_STREAM) == 0;
-            if (!folder) return false;
-            var target = Pidl.CloneOf(full);
-            BeginInvoke(() => Navigate(target)); // 不在 DefView 的回调里直接切换视图
+            var fi = new SHFILEINFO { dwAttributes = Win32.SFGAO_FOLDER | Win32.SFGAO_STREAM | Win32.SFGAO_LINK };
+            Win32.SHGetFileInfoPidl(full, 0, ref fi, (uint)Marshal.SizeOf<SHFILEINFO>(),
+                Win32.SHGFI_PIDL | Win32.SHGFI_ATTRIBUTES | Win32.SHGFI_ATTR_SPECIFIED);
+            Pidl target = null;
+            if ((fi.dwAttributes & Win32.SFGAO_FOLDER) != 0 && (fi.dwAttributes & Win32.SFGAO_STREAM) == 0)
+            {
+                target = Pidl.CloneOf(full);
+            }
+            else if ((fi.dwAttributes & Win32.SFGAO_LINK) != 0)
+            {
+                // 指向目录的 .lnk 快捷方式也在当前标签导航，否则系统默认动词会重新拉起 ReFileBrowser.exe 变成新标签
+                using var linkPidl = Pidl.CloneOf(full);
+                target = AppId.ResolveFolderShortcut(linkPidl?.FileSystemPath);
+            }
+            if (target == null) return false;
+            BeginInvoke(() => { try { Navigate(target); } finally { target.Dispose(); } }); // 不在 DefView 的回调里直接切换视图
             return true;
         }
         catch (COMException) { return false; }
@@ -273,15 +318,23 @@ public sealed class BrowserHost : Control
         }
     }
 
-    /// <summary>下一次导航完成后选中 item（当 item 就在那个文件夹里时）。</summary>
-    public void SelectAfterNavigate(Pidl item) => _selectAfterNav = item;
+    /// <summary>下一次导航完成后选中 item（当 item 就在那个文件夹里时）。接管 item 所有权。</summary>
+    public void SelectAfterNavigate(Pidl item) { _selectAfterNav?.Dispose(); _selectAfterNav = item; }
 
-    /// <summary>打开 item 所在的文件夹并选中它（explorer.exe /select 的效果）。</summary>
+    /// <summary>打开 item 所在的文件夹并选中它（explorer.exe /select 的效果）。接管 item 所有权。</summary>
     public void NavigateAndSelect(Pidl item)
     {
         var parent = item?.Parent();
-        if (parent == null) { Navigate(item); return; }
-        if (_eb == null) { _pendingStart = parent; _selectAfterNav = item; return; }
+        if (parent == null) { try { Navigate(item); } finally { item?.Dispose(); } return; }
+        if (_eb == null)
+        {
+            _pendingStart?.Dispose();
+            _pendingStart = parent;
+            _selectAfterNav?.Dispose();
+            _selectAfterNav = item;
+            return;
+        }
+        _selectAfterNav?.Dispose();
         _selectAfterNav = item;
         _pendingHistoryIndex = -1;
         _eb.BrowseToIDList(parent.Ptr, SBSP_ABSOLUTE);
@@ -290,14 +343,20 @@ public sealed class BrowserHost : Control
 
     public void Navigate(Pidl pidl)
     {
-        if (pidl == null || _eb == null) { if (_eb == null) _pendingStart = pidl; return; }
+        if (pidl == null) return;
+        if (_eb == null)
+        {
+            _pendingStart?.Dispose();
+            _pendingStart = pidl.Clone();
+            return;
+        }
         _pendingHistoryIndex = -1;
         _eb.BrowseToIDList(pidl.Ptr, SBSP_ABSOLUTE);
     }
 
     public void Navigate(string path)
     {
-        var p = Pidl.Parse(path);
+        using var p = Pidl.Parse(path);
         if (p != null) Navigate(p);
     }
 
@@ -309,14 +368,16 @@ public sealed class BrowserHost : Control
         if (_eb == null || i < 0 || i >= _history.Count || i == _index) return;
         var from = Current?.Clone();
         _pendingHistoryIndex = i;
+        _selectAfterNav?.Dispose();
         _selectAfterNav = from;
         _eb.BrowseToIDList(_history[i].Ptr, SBSP_ABSOLUTE);
     }
 
     public void GoUp()
     {
-        var parent = Current?.Parent();
+        using var parent = Current?.Parent();
         if (parent == null) return;
+        _selectAfterNav?.Dispose();
         _selectAfterNav = Current.Clone();
         Navigate(parent);
     }
@@ -340,9 +401,16 @@ public sealed class BrowserHost : Control
     {
         var pidl = Pidl.CloneOf(pidlFolder);
         if (pidl == null) return;
+        Current?.Dispose();
         Current = pidl;
         Title = pidl.DisplayName;
         Icon = ShellIcons.Small(pidl);
+        if (!pidl.ParsingName.StartsWith("search-ms:", StringComparison.OrdinalIgnoreCase))
+        {
+            SearchBaseLocation = null;
+            SearchBaseName = null;
+            SearchQuery = null;
+        }
 
         if (_pendingHistoryIndex >= 0)
         {
@@ -357,21 +425,25 @@ public sealed class BrowserHost : Control
         }
         _pendingHistoryIndex = -1;
 
-
         var select = _selectAfterNav;
         _selectAfterNav = null;
-        if (select != null && pidl.IsImmediateParentOf(select))
-            BeginInvoke(() => SelectChild(select));
+        if (select != null)
+        {
+            if (pidl.IsImmediateParentOf(select)) BeginInvoke(() => SelectChild(select));
+            else select.Dispose();
+        }
 
         Log.W($"navigated host={GetHashCode():X} first={!FirstNavigated} visible={Visible} '{Title}'");
         if (Log.Enabled) ProbeViewLater(pidl.ParsingName);
         FirstNavigated = true;
+        SyncViewAfterNavigate();
         Navigated?.Invoke(this, EventArgs.Empty);
     }
 
     internal void HandleNavigateFailed(IntPtr pidlFolder)
     {
         _pendingHistoryIndex = -1;
+        _selectAfterNav?.Dispose();
         _selectAfterNav = null;
         // 兜底：虚拟位置在 ExplorerBrowser 里打不开（资源管理器专用的页面），交给资源管理器。
         // 文件系统路径打不开（没权限、盘没插）资源管理器也一样打不开，就不转了。
@@ -385,7 +457,7 @@ public sealed class BrowserHost : Control
     private void SelectChild(Pidl child)
     {
         var view = GetShellView();
-        if (view == null) return;
+        if (view == null) { child.Dispose(); return; }
         try
         {
             view.SelectItem(Win32.ILFindLastID(child.Ptr),
@@ -473,12 +545,20 @@ public sealed class BrowserHost : Control
         catch (COMException) { }
         finally { Marshal.ReleaseComObject(view); }
         var state = GetViewState();
-        _savedViewKey = state?.Key;
+        _savedViewState = state;
+        if (state != null) FolderViews.Put(Current, state);
         if (userChange && state != null) UserViewChanged?.Invoke(this);
     }
 
-    private string _savedViewKey;
+    private ViewState _savedViewState;
     private Pidl _savedViewFolder;
+    private Pidl _navTarget;
+    private bool _viewAppliedInCreated;
+    private bool _userInteractedSinceNav;
+    private int _restoreTries;
+
+    /// <summary>用户在文件视图里操作过（点列头、右键菜单、状态栏视图按钮等）。导航完成前系统自己改视图不走这里。</summary>
+    public void NoteUserViewGesture() => _userInteractedSinceNav = true;
 
     /// <summary>视图模式、图标大小、排序列、分组。排序和分组保留原始字节（SORTCOLUMN[] / PROPERTYKEY），原样写回。</summary>
     public sealed class ViewState
@@ -487,7 +567,6 @@ public sealed class BrowserHost : Control
         public byte[] Sort;      // SORTCOLUMN 数组，每项 24 字节：PROPERTYKEY(20) + SORTDIRECTION(4)
         public byte[] Group;     // PROPERTYKEY，20 字节
         public int GroupAsc;
-        public string Key => $"{Mode},{Size}|s{Convert.ToHexString(Sort ?? Array.Empty<byte>())}|g{Convert.ToHexString(Group ?? Array.Empty<byte>())}{GroupAsc}";
     }
 
     private const int SortColumnSize = 24, PropKeySize = 20;
@@ -496,7 +575,12 @@ public sealed class BrowserHost : Control
     {
         var fv = GetFolderView();
         if (fv == null) return null;
-        IntPtr buf = IntPtr.Zero;
+        try { return GetViewState(fv); }
+        finally { Marshal.ReleaseComObject(fv); }
+    }
+
+    private static unsafe ViewState GetViewState(IFolderView2 fv)
+    {
         try
         {
             var s = new ViewState();
@@ -504,28 +588,23 @@ public sealed class BrowserHost : Control
             if (fv.GetSortColumnCount(out int n) >= 0 && n > 0)
             {
                 n = Math.Min(n, 8);
-                buf = Marshal.AllocHGlobal(SortColumnSize * n);
-                if (fv.GetSortColumns(buf, n) >= 0)
+                int bytes = SortColumnSize * n;
+                byte* sortBuf = stackalloc byte[bytes];
+                if (fv.GetSortColumns((IntPtr)sortBuf, n) >= 0)
                 {
-                    s.Sort = new byte[SortColumnSize * n];
-                    Marshal.Copy(buf, s.Sort, 0, s.Sort.Length);
+                    s.Sort = new byte[bytes];
+                    Marshal.Copy((IntPtr)sortBuf, s.Sort, 0, bytes);
                 }
-                Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
             }
-            buf = Marshal.AllocHGlobal(PropKeySize);
-            if (fv.GetGroupBy(buf, out s.GroupAsc) >= 0)
+            byte* grpBuf = stackalloc byte[PropKeySize];
+            if (fv.GetGroupBy((IntPtr)grpBuf, out s.GroupAsc) >= 0)
             {
                 s.Group = new byte[PropKeySize];
-                Marshal.Copy(buf, s.Group, 0, PropKeySize);
+                Marshal.Copy((IntPtr)grpBuf, s.Group, 0, PropKeySize);
             }
             return s;
         }
         catch (COMException) { return null; }
-        finally
-        {
-            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
-            Marshal.ReleaseComObject(fv);
-        }
     }
 
     public void ApplyViewState(ViewState s)
@@ -533,55 +612,139 @@ public sealed class BrowserHost : Control
         if (s == null) return;
         var fv = GetFolderView();
         if (fv == null) return;
-        IntPtr buf = IntPtr.Zero;
+        try { ApplyViewState(fv, s); }
+        finally { Marshal.ReleaseComObject(fv); }
+        _savedViewState = GetViewState(); // 同步过来的不算本标签的「用户修改」
+        _savedViewFolder?.Dispose();
+        _savedViewFolder = Current?.Clone();
+    }
+
+    private static unsafe void ApplyViewState(IFolderView2 fv, ViewState s)
+    {
         try
         {
             fv.SetViewModeAndIconSize(s.Mode, s.Size);
             if (s.Sort is { Length: > 0 })
             {
-                buf = Marshal.AllocHGlobal(s.Sort.Length);
-                Marshal.Copy(s.Sort, 0, buf, s.Sort.Length);
-                fv.SetSortColumns(buf, s.Sort.Length / SortColumnSize);
-                Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
+                fixed (byte* p = s.Sort)
+                    fv.SetSortColumns((IntPtr)p, s.Sort.Length / SortColumnSize);
             }
-            if (s.Group != null)
+            if (s.Group is { Length: >= PropKeySize })
             {
-                buf = Marshal.AllocHGlobal(PropKeySize);
-                Marshal.Copy(s.Group, 0, buf, PropKeySize);
-                fv.SetGroupBy(buf, s.GroupAsc);
+                fixed (byte* p = s.Group)
+                    fv.SetGroupBy((IntPtr)p, s.GroupAsc);
             }
         }
         catch (COMException) { }
-        finally
-        {
-            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
-            Marshal.ReleaseComObject(fv);
-        }
-        _savedViewKey = GetViewState()?.Key; // 同步过来的不算本标签的「用户修改」
-        _savedViewFolder?.Dispose();
-        _savedViewFolder = Current?.Clone();
+    }
+
+    /// <summary>只把当前视图写回系统 Shell Bag（不触发 UserViewChanged），修复被挤掉或陈旧的 Bag。</summary>
+    private void SaveShellBagOnly()
+    {
+        var view = GetShellView();
+        if (view == null) return;
+        try { view.SaveViewState(); }
+        catch (COMException) { }
+        finally { Marshal.ReleaseComObject(view); }
     }
 
     /// <summary>
-    /// 由主窗口定时调用：当前文件夹的视图和上次保存时不一样了就立即保存。
-    /// 系统右键菜单「查看」、点列头排序、分组这些改动不经过我们的代码，只能靠比较发现。
+    /// OnNavigationComplete 同步收尾：绝大多数情况 OnViewCreated 已在视图上屏前套好了记忆视图，
+    /// 这里补写回 Shell Bag 让下次系统原生就能直接读到；若 CDefView 期间改回了默认，也在消息循环重绘前同步纠正。
+    /// </summary>
+    private void SyncViewAfterNavigate()
+    {
+        if (Current == null) return;
+        _savedViewFolder?.Dispose();
+        _savedViewFolder = Current.Clone();
+        _userInteractedSinceNav = false;
+        _restoreTries = 0;
+
+        bool appliedInCreated = _viewAppliedInCreated;
+        _viewAppliedInCreated = false;
+
+        var live = GetViewState();
+        var saved = FolderViews.Get(Current);
+        if (saved != null)
+        {
+            if (live != null && !ViewMatches(saved, live))
+            {
+                Log.W($"sync-apply view '{Title}' mode={saved.Mode} size={saved.Size} (was {live.Mode}/{live.Size})");
+                ApplyViewState(saved);
+                SaveShellBagOnly();
+                live = GetViewState();
+            }
+            else if (appliedInCreated)
+            {
+                SaveShellBagOnly();
+            }
+        }
+        _savedViewState = live;
+    }
+
+    /// <summary>
+    /// 由主窗口定时调用。导航完成后用户在视图内做过交互才写入；导航刚完成且用户未操作时若系统异步打回默认，则还原记住的视图。
     /// </summary>
     public void SaveViewIfChanged()
     {
         if (Current == null) return;
-        string key = GetViewState()?.Key;
-        if (key == null) return;
-        // 刚进一个新文件夹时只记下读到的状态，不当成「用户改了」
+        var state = GetViewState();
+        if (state == null) return;
         if (_savedViewFolder == null || !_savedViewFolder.SameAs(Current))
         {
             _savedViewFolder?.Dispose();
             _savedViewFolder = Current.Clone();
-            _savedViewKey = key;
+            _userInteractedSinceNav = false;
+            _restoreTries = 0;
+            if (!RestoreSavedView(state)) _savedViewState = state;
             return;
         }
-        if (key == _savedViewKey) return;
+        if (SameViewState(state, _savedViewState)) return;
+        if (!_userInteractedSinceNav)
+        {
+            if (!RestoreSavedView(state)) _savedViewState = state;
+            return;
+        }
         Log.W($"view changed in '{Title}', saving");
         SaveView(userChange: true);
+    }
+
+    /// <summary>兜底：若系统异步把视图打回默认、而这个文件夹有记住的查看方式时，套回去并修复 Shell Bag。</summary>
+    private bool RestoreSavedView(ViewState live)
+    {
+        var saved = FolderViews.Get(Current);
+        if (saved == null || ViewMatches(saved, live) || _restoreTries >= 4) return false;
+        _restoreTries++;
+        Log.W($"restore view '{Title}' mode={saved.Mode} size={saved.Size}");
+        ApplyViewState(saved);
+        SaveShellBagOnly();
+        var now = GetViewState();
+        if (now == null || !ViewMatches(saved, now)) _savedViewState = null;
+        return true;
+    }
+
+    private static bool SameViewState(ViewState a, ViewState b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null) return false;
+        return a.Mode == b.Mode && a.Size == b.Size && a.GroupAsc == b.GroupAsc
+            && SameBytes(a.Sort, b.Sort) && SameBytes(a.Group, b.Group);
+    }
+
+    private static bool ViewMatches(ViewState saved, ViewState live)
+    {
+        if (saved.Mode != live.Mode || saved.Size != live.Size) return false;
+        if (saved.Sort is { Length: > 0 } && !SameBytes(saved.Sort, live.Sort)) return false;
+        if (saved.Group != null && (saved.GroupAsc != live.GroupAsc || !SameBytes(saved.Group, live.Group))) return false;
+        return true;
+    }
+
+    private static bool SameBytes(byte[] a, byte[] b)
+    {
+        if (a == null || a.Length == 0) return b == null || b.Length == 0;
+        if (b == null || a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
     }
 
     /// <summary>读当前视图模式和图标尺寸；没有视图时返回 false。</summary>
@@ -625,6 +788,14 @@ public sealed class BrowserHost : Control
         }
         if (disposing)
         {
+            _pendingStart?.Dispose();
+            _pendingStart = null;
+            _selectAfterNav?.Dispose();
+            _selectAfterNav = null;
+            _navTarget?.Dispose();
+            _navTarget = null;
+            _savedViewFolder?.Dispose();
+            _savedViewFolder = null;
             foreach (var h in _history) h.Dispose();
             _history.Clear();
             Current?.Dispose();

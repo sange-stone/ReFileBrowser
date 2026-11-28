@@ -163,7 +163,7 @@ public static class ShellIcons
                 bmp = FromHIcon(fi.hIcon);
             }
         }
-        PathCache[path] = bmp;
+        if (bmp != null && PathCache.Count < 512) PathCache[path] = bmp;
         return bmp;
     }
 

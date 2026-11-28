@@ -160,7 +160,7 @@ public sealed class TitleBar : Control
         var g = e.Graphics;
         int dpi = DeviceDpi;
         g.Clear(Theme.Frame);
-        using var font = Theme.UiFont(dpi);
+        var font = Theme.UiFont(dpi);
 
         for (int i = 0; i < _tabRects.Length; i++)
             if (i != Selected) DrawTab(g, i, font, dpi);

@@ -10,8 +10,8 @@ param([string]$Windhawk = '', [string]$Exe = '', [switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
 $id = 'refilebrowser-explorer-redirect'
-$version = '1.1'
 $src = Join-Path $PSScriptRoot "..\windhawk\$id.wh.cpp"
+$version = if ([IO.File]::ReadAllText($src) -match '(?m)^//\s*@version\s+(\S+)') { $Matches[1] } else { '1.3' }
 
 if (-not $Windhawk) {
     $running = Get-Process windhawk -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -First 1

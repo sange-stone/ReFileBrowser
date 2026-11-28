@@ -105,7 +105,7 @@ public sealed class AppHost : ApplicationContext, IMessageFilter
             f = _spare;
             _spare = null;
             if (select != null) f.Active?.NavigateAndSelect(select);
-            else if (target != null) f.Active?.Navigate(target);
+            else if (target != null) { f.Active?.Navigate(target); target.Dispose(); }
             f.PlaceOnCursorMonitor();
             Unveil(f);
         }
@@ -142,7 +142,6 @@ public sealed class AppHost : ApplicationContext, IMessageFilter
         f.IsSpare = true;
         Win32.Cloak(f.Handle, true);
         f.Show();
-        Taskbar.Remove(f.Handle);
         _spare = f;
     }
 
@@ -186,16 +185,38 @@ public sealed class AppHost : ApplicationContext, IMessageFilter
 
     public void Exit()
     {
+        var openPaths = _windows
+            .Where(w => !w.IsDisposed && !w.IsClosing)
+            .SelectMany(w => w.Tabs)
+            .Where(t => !t.IsDisposed && t.Current != null)
+            .Select(t => t.Current.ParsingName)
+            .ToList();
+        if (openPaths.Count > 0) Store.SaveSession(openPaths);
+
+        _spareTimer.Stop();
+        _spareTimer.Dispose();
+        BrowserHost.UserViewChanged -= SyncView;
+        Application.RemoveMessageFilter(this);
         foreach (var w in _windows.ToList()) w.Close();
         _spare?.Close();
         _spare?.Dispose();
+        Store.Flush();
         _msg.DestroyHandle();
         ExitThread();
     }
 
     public bool PreFilterMessage(ref Message m)
     {
+        if ((m.Msg == Win32.WM_LBUTTONUP || (m.Msg == Win32.WM_KEYDOWN && (int)m.WParam == 0x0D /* VK_RETURN */))
+            && Win32.ClassOf(m.HWnd) == "#32768")
+        {
+            // 点或回车确认系统右键菜单项（如 查看 -> 超大图标 / 排序 / 分组）时标记用户交互，避免被当成系统改动回滚
+            var activeForm = LastActive;
+            if (activeForm != null && !activeForm.IsDisposed) activeForm.Active?.NoteUserViewGesture();
+            return false;
+        }
         if (m.Msg < Win32.WM_KEYDOWN || (m.Msg > Win32.WM_SYSCHAR && m.Msg != Win32.WM_MOUSEWHEEL
+            && m.Msg != Win32.WM_LBUTTONDOWN && m.Msg != Win32.WM_RBUTTONDOWN
             && m.Msg != Win32.WM_XBUTTONDOWN && m.Msg != Win32.WM_XBUTTONUP))
             return false;
         var ctl = Control.FromChildHandle(m.HWnd);
@@ -225,7 +246,13 @@ public sealed class AppHost : ApplicationContext, IMessageFilter
                     var parts = s.Split('\0');
                     string cwd = parts[0];
                     var args = parts.Skip(1).Where(a => a.Length > 0)
-                        .Select(a => !a.StartsWith("-") && !a.StartsWith("/") && !a.StartsWith("::") && !Path.IsPathRooted(a) && !a.Contains(':') && Directory.Exists(Path.Combine(cwd, a)) ? Path.Combine(cwd, a) : a)
+                        .Select(a =>
+                        {
+                            if (a.StartsWith("-") || a.StartsWith("/") || a.StartsWith("::") || Path.IsPathRooted(a) || a.Contains(':'))
+                                return a;
+                            string full = Path.Combine(cwd, a);
+                            return Directory.Exists(full) || File.Exists(full) ? full : a;
+                        })
                         .ToArray();
                     // 先回复发送方，再异步开窗口，避免对方 SendMessage 等太久
                     m.Result = (IntPtr)1;

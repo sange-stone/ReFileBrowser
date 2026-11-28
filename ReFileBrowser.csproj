@@ -17,7 +17,7 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <TieredPGO>true</TieredPGO>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <!-- 不用设计器，控件的公开属性不需要序列化标注 -->
     <NoWarn>$(NoWarn);WFO1000</NoWarn>
   </PropertyGroup>

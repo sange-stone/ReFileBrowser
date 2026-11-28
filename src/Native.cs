@@ -359,6 +359,9 @@ public static class Win32
     public const int WM_MENUCHAR = 0x0120;
     public const int WM_DRAWITEM = 0x002B;
     public const int WM_MEASUREITEM = 0x002C;
+    public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_LBUTTONUP = 0x0202;
+    public const int WM_RBUTTONDOWN = 0x0204;
     public const int WM_MOUSEWHEEL = 0x020A;
     public const int WM_XBUTTONDOWN = 0x020B;
     public const int WM_XBUTTONUP = 0x020C;
@@ -415,6 +418,12 @@ public static class Win32
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    public const uint GW_HWNDNEXT = 2;
+
+    [DllImport("shlwapi.dll")] public static extern int SHAutoComplete(IntPtr hwndEdit, uint dwFlags);
+    public const uint SHACF_FILESYS_DIRS = 0x00000020, SHACF_AUTOSUGGEST_FORCE_ON = 0x10000000;
 
     public const int GWL_EXSTYLE = -20;
     public const long WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000, WS_EX_LAYERED = 0x80000;
@@ -448,7 +457,7 @@ public static class Win32
     [DllImport("shell32.dll")] public static extern bool ILIsParent(IntPtr pidl1, IntPtr pidl2, bool fImmediate);
     [DllImport("shell32.dll")] public static extern IntPtr ILFindLastID(IntPtr pidl);
     [DllImport("shell32.dll")] public static extern IntPtr ILCombine(IntPtr pidl1, IntPtr pidl2);
-    public const uint SHGFI_ATTRIBUTES = 0x800;
+    public const uint SHGFI_ATTRIBUTES = 0x800, SHGFI_ATTR_SPECIFIED = 0x20000;
     public const uint SFGAO_FOLDER = 0x20000000, SFGAO_STREAM = 0x00400000, SFGAO_LINK = 0x00010000;
     [DllImport("shell32.dll", EntryPoint = "SHGetFileInfoW", CharSet = CharSet.Unicode)] public static extern IntPtr SHGetFileInfoPidl(IntPtr pidl, uint attr, ref SHFILEINFO psfi, uint cb, uint flags);
     [DllImport("shell32.dll", EntryPoint = "SHGetFileInfoW", CharSet = CharSet.Unicode)] public static extern IntPtr SHGetFileInfoPath(string path, uint attr, ref SHFILEINFO psfi, uint cb, uint flags);

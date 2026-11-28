@@ -202,7 +202,7 @@ public sealed partial class MainForm
         {
             var v = ViewModes[i];
             var it = Item(m, v.text, Ico(v.img), () => { WithFolderView(fv => fv.SetViewModeAndIconSize(v.mode, v.size)); Active?.SaveView(userChange: true); });
-            if (i == current) it.Font = new Font(m.Font, FontStyle.Bold);
+            if (i == current) it.Font = Theme.UiFont(DeviceDpi, bold: true);
         }
         m.Items.Add(new ToolStripSeparator());
         var show = new ToolStripMenuItem("显示") { Padding = new Padding(0, S(3), 0, S(3)) };
@@ -277,7 +277,7 @@ public sealed partial class MainForm
         _nav.Forward += () => Active?.GoForward();
         _nav.Up += () => Active?.GoUp();
         _nav.RefreshClicked += () => Active?.Refresh2();
-        _nav.NavigateTo += p => Active?.Navigate(p.Clone());
+        _nav.NavigateTo += p => Active?.Navigate(p);
         _nav.MiddleNavigate += p => AddTab(p.Clone(), false, _title.Selected + 1);
         _nav.AddressEntered += NavigateAddress;
         _nav.SearchEntered += Search;
@@ -288,24 +288,25 @@ public sealed partial class MainForm
         _nav.OverflowMenu += (list, r) =>
         {
             var m = NewMenu();
-            foreach (var p in Enumerable.Reverse(list)) { var c = p; Item(m, c.DisplayName, ShellIcons.Small(c), () => Active?.Navigate(c.Clone())); }
+            foreach (var p in Enumerable.Reverse(list)) { var c = p; Item(m, c.DisplayName, ShellIcons.Small(c), () => Active?.Navigate(c)); }
             ShowBelow(m, _nav.RectangleToScreen(r));
         };
     }
 
     private void NavigateAddress(string text)
     {
-        text = text.Trim().Trim('"');
+        text = text.Trim();
         if (text.Length == 0) { Active?.FocusView(); return; }
-        string expanded = Environment.ExpandEnvironmentVariables(text);
+        string unquoted = text.Trim('"');
+        string expanded = Environment.ExpandEnvironmentVariables(unquoted);
         if (File.Exists(expanded) && !Directory.Exists(expanded))
         {
             Launch(expanded, null);
             return;
         }
-        var p = Pidl.Parse(expanded);
+        using var p = Pidl.Parse(expanded);
         if (p != null) { Active?.Navigate(p); Active?.FocusView(); return; }
-        // 和资源管理器一样：不是路径就当命令运行（cmd、notepad、网址等）
+        // 和资源管理器一样：不是路径就当命令运行（支持带参数，如 cmd /k dir、code .、网址等）
         Launch(text, Active?.Current?.FileSystemPath);
     }
 
@@ -313,7 +314,10 @@ public sealed partial class MainForm
     {
         try
         {
-            var psi = new ProcessStartInfo(target) { UseShellExecute = true };
+            string file = target, args = "";
+            if (!File.Exists(target) && !Directory.Exists(target) && !target.Contains("://", StringComparison.Ordinal))
+                SplitCommand(target, out file, out args);
+            var psi = new ProcessStartInfo(file) { UseShellExecute = true, Arguments = args };
             if (workDir != null) psi.WorkingDirectory = workDir;
             Process.Start(psi);
         }
@@ -323,22 +327,46 @@ public sealed partial class MainForm
         }
     }
 
+    private static void SplitCommand(string raw, out string file, out string args)
+    {
+        raw = raw.Trim();
+        if (raw.StartsWith('"'))
+        {
+            int end = raw.IndexOf('"', 1);
+            if (end > 1)
+            {
+                file = raw[1..end];
+                args = raw[(end + 1)..].TrimStart();
+                return;
+            }
+        }
+        int sp = raw.IndexOfAny(new[] { ' ', '\t' });
+        if (sp > 0)
+        {
+            file = raw[..sp];
+            args = raw[(sp + 1)..].TrimStart();
+        }
+        else { file = raw; args = ""; }
+    }
+
     private void Search(string q)
     {
         var a = Active;
         if (a?.Current == null) return;
         q = q.Trim();
         if (q.Length == 0) return;
-        // 在搜索结果里再搜，仍然以原始文件夹为范围
-        string loc = a.Current.ParsingName;
-        if (loc.StartsWith("search-ms:", StringComparison.OrdinalIgnoreCase) && _lastSearchLocation != null) loc = _lastSearchLocation;
-        _lastSearchLocation = loc;
-        string uri = $"search-ms:displayname={Uri.EscapeDataString(q + " - " + a.Current.DisplayName)}&crumb=location:{Uri.EscapeDataString(loc)}&query={Uri.EscapeDataString(q)}";
-        var p = Pidl.Parse(uri);
+        // 每个标签独立记住搜索基准目录和原始目录名：二次搜索不会串标签，也不会让标题层层嵌套
+        string curLoc = a.Current.ParsingName;
+        bool inSearch = curLoc.StartsWith("search-ms:", StringComparison.OrdinalIgnoreCase);
+        string loc = inSearch && !string.IsNullOrEmpty(a.SearchBaseLocation) ? a.SearchBaseLocation : curLoc;
+        string baseName = inSearch && !string.IsNullOrEmpty(a.SearchBaseName) ? a.SearchBaseName : a.Current.DisplayName;
+        a.SearchBaseLocation = loc;
+        a.SearchBaseName = baseName;
+        a.SearchQuery = q;
+        string uri = $"search-ms:displayname={Uri.EscapeDataString(q + " - " + baseName)}&crumb=location:{Uri.EscapeDataString(loc)}&query={Uri.EscapeDataString(q)}";
+        using var p = Pidl.Parse(uri);
         if (p != null) a.Navigate(p);
     }
-
-    private string _lastSearchLocation;
 
     private void ShowHistoryMenu(Rectangle screen)
     {
@@ -349,7 +377,7 @@ public sealed partial class MainForm
         {
             int idx = i;
             var it = Item(m, a.History[i].DisplayName, ShellIcons.Small(a.History[i]), () => a.GoToHistory(idx));
-            if (i == a.HistoryIndex) it.Font = new Font(m.Font, FontStyle.Bold);
+            if (i == a.HistoryIndex) it.Font = Theme.UiFont(DeviceDpi, bold: true);
         }
         ShowBelow(m, screen);
     }
@@ -410,13 +438,13 @@ public sealed partial class MainForm
 
     private void WireFav()
     {
-        // 和 360 一样：点收藏总是新开一个标签，不替换当前标签
-        _fav.Open += (bm, _) => OpenBookmark(bm, true);
+        // 点收藏新开标签。当前标签已经是这个目录时不再开一个。
+        _fav.Open += (bm, _) => OpenBookmark(bm, true, skipIfCurrent: true);
         _fav.ItemMenu += (bm, p) =>
         {
             var m = NewMenu();
             var open = Item(m, "在新标签页中打开", Ico("tab_add_fore"), () => OpenBookmark(bm, true));
-            open.Font = new Font(m.Font, FontStyle.Bold);
+            open.Font = Theme.UiFont(DeviceDpi, bold: true);
             Item(m, "在当前标签页中打开", null, () => OpenBookmark(bm, false));
             m.Items.Add(new ToolStripSeparator());
             Item(m, "重命名", Ico("tool_rename"), () =>
@@ -439,7 +467,7 @@ public sealed partial class MainForm
         _fav.MoreMenu += (hidden, r) =>
         {
             var m = NewMenu();
-            foreach (var bm in hidden) { var b = bm; Item(m, b.Name, ShellIcons.SmallForPath(b.Path), () => OpenBookmark(b, true)); }
+            foreach (var bm in hidden) { var b = bm; Item(m, b.Name, ShellIcons.SmallForPath(b.Path), () => OpenBookmark(b, true, skipIfCurrent: true)); }
             if (hidden.Count > 0) m.Items.Add(new ToolStripSeparator());
             Item(m, "收藏当前文件夹", Ico("favorite_icon"), AddCurrentToFavorites);
             Item(m, "从 360 文件夹重新导入收藏", Ico("menu_sysexplorer"), ReimportFrom360);
@@ -447,17 +475,33 @@ public sealed partial class MainForm
         };
     }
 
-    private void OpenBookmark(Bookmark bm, bool newTab)
+    private void OpenBookmark(Bookmark bm, bool newTab, bool skipIfCurrent = false)
     {
-        var p = Pidl.Parse(Environment.ExpandEnvironmentVariables(bm.Path));
+        string expanded = Environment.ExpandEnvironmentVariables(bm.Path);
+        var p = Pidl.Parse(expanded);
         if (p == null)
         {
             MessageBox.Show(this, $"打不开“{bm.Path}”，可能已被移动或删除。", "ReFileBrowser", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (File.Exists(bm.Path) && !Directory.Exists(bm.Path)) { p.Dispose(); Launch(bm.Path, null); return; }
+        if (File.Exists(expanded) && !Directory.Exists(expanded)) { p.Dispose(); Launch(expanded, null); return; }
+        if (newTab && skipIfCurrent && SameFolder(Active?.Current, p))
+        {
+            p.Dispose();
+            Active?.FocusView();
+            return;
+        }
         if (newTab) AddTab(p, true, _title.Selected + 1);
-        else { Active?.Navigate(p); Active?.FocusView(); }
+        else { try { Active?.Navigate(p); Active?.FocusView(); } finally { p.Dispose(); } }
+    }
+
+    private static bool SameFolder(Pidl a, Pidl b)
+    {
+        if (a == null || b == null) return false;
+        if (a.SameAs(b)) return true;
+        string pa = a.FileSystemPath, pb = b.FileSystemPath;
+        if (string.IsNullOrEmpty(pa) || string.IsNullOrEmpty(pb)) return false;
+        return string.Equals(pa.TrimEnd('\\'), pb.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
     }
 
     private void AddCurrentToFavorites()
@@ -507,16 +551,33 @@ public sealed partial class MainForm
         {
             int idx = i;
             var it = Item(m, Tabs[i].Title, Tabs[i].Icon, () => SelectTab(idx));
-            if (i == _title.Selected) it.Font = new Font(m.Font, FontStyle.Bold);
+            if (i == _title.Selected) it.Font = Theme.UiFont(DeviceDpi, bold: true);
         }
         m.Items.Add(new ToolStripSeparator());
         Item(m, "新建标签页", Ico("tab_add_fore"), () => AddTab(Pidl.ThisPC(), true));
         m.Show(new Point(screen.Right - m.PreferredSize.Width, screen.Bottom + S(8)));
     }
 
+    private void RestoreLastSession()
+    {
+        var paths = Store.LoadSession();
+        if (paths.Count == 0) return;
+        bool opened = false;
+        foreach (var path in paths)
+        {
+            var p = Pidl.Parse(path);
+            if (p == null) continue;
+            if (Tabs.Any(t => t.Current != null && t.Current.SameAs(p))) { p.Dispose(); continue; }
+            AddTab(p, !opened);
+            opened = true;
+        }
+    }
+
     private void ShowMainMenu(Rectangle screen)
     {
         var m = NewMenu();
+        Item(m, "恢复上次会话", Ico("tab_add_fore"), RestoreLastSession).Enabled = Store.HasSavedSession();
+        m.Items.Add(new ToolStripSeparator());
         Item(m, "添加桌面图标", Ico("menu_shortcut"), () =>
         {
             Integration.CreateDesktopShortcut();
@@ -531,6 +592,7 @@ public sealed partial class MainForm
             if (MessageBox.Show(this, q, "ReFileBrowser", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             Integration.RunElevated(isDefault ? "--unregister" : "--register");
         });
+        Item(m, "接管状态自检", null, () => MessageBox.Show(this, Integration.GetTakeoverReport(), "ReFileBrowser 接管状态"));
         Item(m, "开机预加载（打开更快）", Ico("menu_update"), () => Integration.SetAutostart(!Integration.IsAutostart()), Integration.IsAutostart());
         m.Items.Add(new ToolStripSeparator());
         Item(m, "退出", Ico("menu_exit"), () => AppHost.Instance.Exit());

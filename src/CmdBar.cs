@@ -121,4 +121,10 @@ public sealed class CmdBar : Control
         if (e.Button == MouseButtons.Left && h >= 0 && h == p && _btns[h].Enabled && !_btns[h].Drop)
             Clicked?.Invoke(_btns[h].Cmd, _btns[h].Rect);
     }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _tip.Dispose();
+        base.Dispose(disposing);
+    }
 }

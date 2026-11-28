@@ -41,6 +41,7 @@ public sealed class NavBar : Control
         BackColor = Color.White;
         Controls.Add(_edit);
         Controls.Add(_search);
+        _edit.HandleCreated += (_, _) => Win32.SHAutoComplete(_edit.Handle, Win32.SHACF_FILESYS_DIRS | Win32.SHACF_AUTOSUGGEST_FORCE_ON);
         _edit.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; var t = _edit.Text; EndEdit(); AddressEntered?.Invoke(t); }
@@ -65,6 +66,7 @@ public sealed class NavBar : Control
         _canBack = canBack; _canFwd = canFwd; _canUp = canUp;
         if (current != null && (_current == null || !_current.SameAs(current)))
         {
+            _current?.Dispose();
             _current = current.Clone();
             _icon = ShellIcons.Small(current);
             foreach (var s in _segs) s.Pidl.Dispose();
@@ -104,11 +106,31 @@ public sealed class NavBar : Control
 
     public void FocusSearch() { _search.Focus(); _search.SelectAll(); }
     public bool SearchFocused => _search.Focused;
+    public string SearchText { get => _search.Text; set => _search.Text = value ?? ""; }
     public void ClearSearch() => _search.Text = "";
 
     protected override void OnResize(EventArgs e) { base.OnResize(e); DoLayout(); }
 
-    protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); DoLayout(); }
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        var f = Theme.UiFont(DeviceDpi);
+        _edit.Font = f;
+        _search.Font = f;
+        DoLayout();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _current?.Dispose();
+            _current = null;
+            foreach (var s in _segs) s.Pidl.Dispose();
+            _segs.Clear();
+        }
+        base.Dispose(disposing);
+    }
 
     private void DoLayout()
     {
@@ -142,7 +164,7 @@ public sealed class NavBar : Control
 
     private void LayoutSegments()
     {
-        using var font = Theme.UiFont(DeviceDpi);
+        var font = Theme.UiFont(DeviceDpi);
         int arrowW = S(16), pad = S(4);
         var widths = _segs.Select(s => TextRenderer.MeasureText(s.Text, font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + pad * 2).ToList();
         int avail = _crumb.Width - S(4);
@@ -203,7 +225,7 @@ public sealed class NavBar : Control
         DrawStrip(g, "nav_forward", _fwd, Part.Forward, _canFwd, dpi);
         DrawStrip(g, "nav_more", _more, Part.More, _canBack || _canFwd, dpi);
         if (_canUp && _hot.part == Part.Up)
-            Theme.DrawNine(g, Theme.Img(_pressed.part == Part.Up ? "tab_add_pushed" : "tab_add_hot", 96), _up, 10, 10, 10, 10, 96);
+            Theme.DrawNine(g, Theme.Img(_pressed.part == Part.Up ? "tab_add_pushed" : "tab_add_hot", 96), _up, 5, 5, 5, 5, dpi);
         DrawStrip(g, "nav_up", new Rectangle(_up.X + (_up.Width - S(16)) / 2, _up.Y + (_up.Height - S(16)) / 2, S(16), S(16)), Part.Up, _canUp, dpi);
 
         Theme.DrawBorder(g, _addr, Theme.EditBorder, dpi);
@@ -212,10 +234,10 @@ public sealed class NavBar : Control
 
         if (!Editing)
         {
-            using var font = Theme.UiFont(dpi);
+            var font = Theme.UiFont(dpi);
             if (!_overflow.IsEmpty)
             {
-                HotBg(g, _overflow, Part.Overflow, -1);
+                HotBg(g, _overflow, Part.Overflow, -1, dpi);
                 DrawArrow(g, _overflow, dpi, true);
             }
             for (int i = 0; i < _segs.Count; i++)
@@ -242,26 +264,23 @@ public sealed class NavBar : Control
             }
         }
 
-        HotBg(g, _drop, Part.Drop, -1);
+        HotBg(g, _drop, Part.Drop, -1, dpi);
         Theme.DrawCentered(g, Theme.Cell("tool_arrow", dpi, 4, 0), _drop, dpi, 8);
-        HotBg(g, _refresh, Part.Refresh, -1);
+        HotBg(g, _refresh, Part.Refresh, -1, dpi);
         Theme.DrawCentered(g, Theme.Img("addr_refresh", dpi), _refresh, dpi);
         Theme.DrawCentered(g, Theme.Img("edit_search", dpi), _searchBtn, dpi);
     }
 
     private void DrawArrow(Graphics g, Rectangle r, int dpi, bool left)
     {
-        var img = Theme.Img("addr_btn_arrow", dpi);
-        if (!left) { Theme.DrawCentered(g, img, r, dpi, 8); return; }
-        using var flipped = (Bitmap)img.Clone();
-        flipped.RotateFlip(RotateFlipType.RotateNoneFlipX);
-        Theme.DrawCentered(g, flipped, r, dpi, 8);
+        var img = left ? Theme.ImgFlippedX("addr_btn_arrow", dpi) : Theme.Img("addr_btn_arrow", dpi);
+        Theme.DrawCentered(g, img, r, dpi, 8);
     }
 
-    private void HotBg(Graphics g, Rectangle r, Part part, int seg)
+    private void HotBg(Graphics g, Rectangle r, Part part, int seg, int dpi)
     {
         if (_hot.part != part || _hot.seg != seg) return;
-        Theme.DrawNine(g, Theme.Img(_pressed.part == part ? "tab_add_pushed" : "tab_add_hot", 96), r, 5, 10, 5, 10, 96);
+        Theme.DrawNine(g, Theme.Img(_pressed.part == part ? "tab_add_pushed" : "tab_add_hot", 96), r, 5, 5, 5, 5, dpi);
     }
 
     private void DrawStrip(Graphics g, string name, Rectangle r, Part part, bool enabled, int dpi)

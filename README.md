@@ -28,7 +28,7 @@
 | 区域 | 内容 |
 |---|---|
 | 标签栏 | 新建（默认「此电脑」）、关闭、中键关闭、拖动排序、拖出成新窗口、拖回合并、右键菜单、标签列表 |
-| 收藏栏 | 点击在新标签打开；拖文件夹进来添加；右键重命名/删除；放不下的收进 » |
+| 收藏栏 | 点击在新标签打开（当前标签已经是这个目录时不再开）；拖文件夹进来添加；右键重命名/删除；放不下的收进 » |
 | 工具栏 | 新建（系统「新建」菜单）、查看方式、复制、剪切、粘贴、重命名、删除 |
 | 地址栏 | 面包屑跳转、点箭头列子文件夹、点空白处手动输入、历史下拉、刷新；输入非路径时当命令运行 |
 | 搜索 | 在当前文件夹用 Windows 搜索 |
@@ -110,7 +110,8 @@ powershell -File tools\install_mod.ps1 -Uninstall   卸载
 | `%APPDATA%\ReFileBrowser\bookmarks.txt` | 收藏（`名称\t路径`，UTF-8） |
 | `%APPDATA%\ReFileBrowser\history.txt` | 地址栏历史（最多 30 条） |
 | `%APPDATA%\ReFileBrowser\registry-backup.txt` | 接管前的注册表原值 |
-| `HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\<n>\ReFileBrowser` | 每个文件夹的查看方式、排序、分组 |
+| `%APPDATA%\ReFileBrowser\views.txt` | 每个文件夹的查看方式（自己记的一份，打开时系统打回默认就按这份套回去） |
+| `HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\<n>\ReFileBrowser` | 系统那份查看方式。打开文件夹时它会先显示默认详细信息，不能单靠它 |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ReFileBrowser` 值 | 开机预加载 |
 
 第一次运行时，如果装过 360 文件管理器，会从 `%APPDATA%\360FileBrowser\Profile\` 导入收藏和地址历史。
@@ -170,6 +171,6 @@ PowerShell 脚本只用 ASCII：Windows PowerShell 5.1 按系统 ANSI 编码读�
 
 ## 已知问题
 
-- 查看方式偶尔仍显示默认排列，尚未稳定复现。
+- 打开文件夹时系统会先画出默认详细信息；记住过的查看方式会随后套回去。
 - 冷启动（未开预加载）时窗口约 0.5 秒出现，之后 shell 扩展加载仍会占用一会儿 CPU。
 - 界面只有中文。

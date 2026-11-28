@@ -17,6 +17,7 @@ public sealed class FavBar : Control
     private int _hot = -1, _pressed = -1;
     private bool _moreHot;
     private int _dragFrom = -1; private Point _dragStart; private bool _dragging;
+    private readonly Action _onBookmarksChanged;
 
     public FavBar()
     {
@@ -25,7 +26,14 @@ public sealed class FavBar : Control
         SetStyle(ControlStyles.Selectable, false);
         BackColor = Color.White;
         AllowDrop = true;
-        Store.BookmarksChanged += () => { if (!IsDisposed) { DoLayout(); Invalidate(); } };
+        _onBookmarksChanged = () => { if (!IsDisposed) { DoLayout(); Invalidate(); } };
+        Store.BookmarksChanged += _onBookmarksChanged;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Store.BookmarksChanged -= _onBookmarksChanged;
+        base.Dispose(disposing);
     }
 
     private int S(int v) => Theme.S(v, DeviceDpi);
@@ -40,7 +48,7 @@ public sealed class FavBar : Control
         _more = new Rectangle(Width - S(8) - S(16), (h - S(16)) / 2, S(16), S(16));
         int x = _star.Right + S(4);
         int limit = _more.Left - S(16);
-        using var font = Theme.UiFont(DeviceDpi);
+        var font = Theme.UiFont(DeviceDpi);
         int chrome = S(6) + S(16) + S(4) + S(6);   // 左边距 + 图标 + 间距 + 右边距
         int minW = chrome + S(36);                  // 至少要能显示两三个字加省略号
         bool full = false;
@@ -73,7 +81,7 @@ public sealed class FavBar : Control
         int dpi = DeviceDpi;
         g.Clear(Color.White);
         Theme.DrawCentered(g, Theme.Img("favorite_icon", 96), _star, dpi);
-        using var font = Theme.UiFont(dpi);
+        var font = Theme.UiFont(dpi);
         if (Store.Bookmarks.Count == 0)
         {
             var tip = Rectangle.FromLTRB(_star.Right + S(6), 0, _more.Left, Height);

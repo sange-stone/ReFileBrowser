@@ -19,6 +19,10 @@ public static class Store
     private static string BookmarksFile => Path.Combine(Dir, "bookmarks.txt");
     private static string HistoryFile => Path.Combine(Dir, "history.txt");
     private static string SettingsFile => Path.Combine(Dir, "settings.ini");
+    private static string SessionFile => Path.Combine(Dir, "session.txt");
+
+    private static System.Windows.Forms.Timer _flushTimer;
+    private static bool _historyDirty;
 
     private static readonly string Profile360 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "360FileBrowser", "Profile");
 
@@ -61,6 +65,7 @@ public static class Store
         PaneSettings.NavPane = GetBool("NavPane", true);
         PaneSettings.PreviewPane = GetBool("PreviewPane", false);
         PaneSettings.DetailsPane = GetBool("DetailsPane", false);
+        FolderViews.Load();
     }
 
     public static bool GetBool(string key, bool def) => Settings.TryGetValue(key, out var v) ? v == "1" : def;
@@ -81,9 +86,44 @@ public static class Store
         BookmarksChanged?.Invoke();
     }
 
-    public static void SaveHistory() => WriteSafe(HistoryFile, History.Take(30));
+    public static void SaveHistory() { _historyDirty = false; WriteSafe(HistoryFile, History.Take(30)); }
 
     public static void SaveAll() { SaveSettings(); SaveBookmarks(); SaveHistory(); }
+
+    /// <summary>合并高频写盘（历史/视图），1 秒后统一落盘；关窗和退出时调 Flush() 立刻写入。</summary>
+    internal static void ScheduleFlush()
+    {
+        if (_flushTimer == null)
+        {
+            _flushTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _flushTimer.Tick += (_, _) => Flush();
+        }
+        _flushTimer.Stop();
+        _flushTimer.Start();
+    }
+
+    public static void Flush()
+    {
+        _flushTimer?.Stop();
+        if (_historyDirty) SaveHistory();
+        FolderViews.Flush();
+    }
+
+    public static void SaveSession(IEnumerable<string> paths)
+    {
+        var list = paths?.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).Take(64).ToList();
+        if (list == null || list.Count == 0) return;
+        WriteSafe(SessionFile, list);
+    }
+
+    public static bool HasSavedSession() => File.Exists(SessionFile) && new FileInfo(SessionFile).Length > 0;
+
+    public static List<string> LoadSession()
+    {
+        if (!File.Exists(SessionFile)) return new();
+        try { return File.ReadAllLines(SessionFile, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)).ToList(); }
+        catch (IOException) { return new(); }
+    }
 
     public static void AddHistory(string path)
     {
@@ -91,7 +131,8 @@ public static class Store
         History.RemoveAll(h => string.Equals(h.TrimEnd('\\'), path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
         History.Insert(0, path);
         if (History.Count > 30) History.RemoveRange(30, History.Count - 30);
-        SaveHistory();
+        _historyDirty = true;
+        ScheduleFlush();
     }
 
     private static void WriteSafe(string file, IEnumerable<string> lines)
@@ -163,5 +204,84 @@ public static class Store
             Set("WindowWidth", r - l);
             Set("WindowHeight", b - t);
         }
+    }
+}
+
+/// <summary>
+/// 每个文件夹的查看方式，自己存一份。系统那份会在打开时被默认详细信息盖掉。
+/// 行格式：路径、模式、图标尺寸、排序、分组、分组方向，以 Tab 分隔。排序和分组空着表示不改。
+/// </summary>
+public static class FolderViews
+{
+    private static string FilePath => Path.Combine(Store.Dir, "views.txt");
+    private static readonly Dictionary<string, BrowserHost.ViewState> Map = new(StringComparer.OrdinalIgnoreCase);
+    private static bool _dirty;
+
+    public static void Load()
+    {
+        Map.Clear();
+        if (!File.Exists(FilePath)) return;
+        foreach (var line in File.ReadAllLines(FilePath, Encoding.UTF8))
+        {
+            var a = line.Split('\t');
+            if (a.Length < 3 || a[0].Length == 0) continue;
+            if (!int.TryParse(a[1], out int mode) || !int.TryParse(a[2], out int size)) continue;
+            try
+            {
+                var s = new BrowserHost.ViewState { Mode = mode, Size = size };
+                if (a.Length > 3 && a[3].Length > 0) s.Sort = Convert.FromHexString(a[3]);
+                if (a.Length > 4 && a[4].Length > 0) s.Group = Convert.FromHexString(a[4]);
+                if (a.Length > 5 && int.TryParse(a[5], out int asc)) s.GroupAsc = asc;
+                Map[a[0]] = s;
+            }
+            catch (FormatException) { }
+        }
+    }
+
+    public static BrowserHost.ViewState Get(Pidl folder)
+    {
+        string key = KeyOf(folder);
+        return key != null && Map.TryGetValue(key, out var s) ? s : null;
+    }
+
+    public static void Put(Pidl folder, BrowserHost.ViewState state)
+    {
+        string key = KeyOf(folder);
+        if (key == null || state == null) return;
+        Map[key] = state;
+        _dirty = true;
+        Store.ScheduleFlush();
+    }
+
+    internal static void Flush()
+    {
+        if (!_dirty) return;
+        _dirty = false;
+        try
+        {
+            Directory.CreateDirectory(Store.Dir);
+            string tmp = FilePath + ".tmp";
+            File.WriteAllLines(tmp, Map.Select(kv => string.Join('\t',
+                kv.Key, kv.Value.Mode, kv.Value.Size,
+                kv.Value.Sort == null ? "" : Convert.ToHexString(kv.Value.Sort),
+                kv.Value.Group == null ? "" : Convert.ToHexString(kv.Value.Group),
+                kv.Value.GroupAsc)), new UTF8Encoding(false));
+            File.Move(tmp, FilePath, true);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static string KeyOf(Pidl folder)
+    {
+        if (folder == null) return null;
+        string path = folder.FileSystemPath;
+        if (!string.IsNullOrEmpty(path))
+        {
+            if (path.Length > 3) path = path.TrimEnd('\\');
+            return path;
+        }
+        string name = folder.ParsingName;
+        return string.IsNullOrEmpty(name) ? null : name;
     }
 }

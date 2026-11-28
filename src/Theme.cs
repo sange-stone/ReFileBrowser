@@ -25,17 +25,30 @@ public static class Theme
 
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "assets", "icons");
     private static readonly Dictionary<string, Bitmap> Cache = new();
+    private static readonly Dictionary<(int dpi, bool bold), Font> FontCache = new();
 
     public static int S(int logical, int dpi) => (int)Math.Round(logical * dpi / 96.0);
 
-    /// <summary>取图片；缩放 ≥150% 时优先用 name200.png。</summary>
+    /// <summary>取图片；缩放 ≥150% 时优先用 name200.png。先查缓存，避免绘制热路径反复 File.Exists。</summary>
     public static Bitmap Img(string name, int dpi)
     {
-        bool hi = dpi >= 144 && File.Exists(Path.Combine(Dir, name + "200.png"));
-        string key = hi ? name + "200" : name;
-        if (Cache.TryGetValue(key, out var b)) return b;
-        string path = Path.Combine(Dir, key + ".png");
+        bool wantHi = dpi >= 144;
+        string cacheKey = wantHi ? name + "@2x" : name;
+        if (Cache.TryGetValue(cacheKey, out var b)) return b;
+        string hiPath = wantHi ? Path.Combine(Dir, name + "200.png") : null;
+        string path = hiPath != null && File.Exists(hiPath) ? hiPath : Path.Combine(Dir, name + ".png");
         b = File.Exists(path) ? LoadPng(path) : new Bitmap(1, 1);
+        Cache[cacheKey] = b;
+        return b;
+    }
+
+    /// <summary>取水平翻转后的图片（缓存，避免每帧 Clone + RotateFlip）。</summary>
+    public static Bitmap ImgFlippedX(string name, int dpi)
+    {
+        string key = $"{name}#{dpi >= 144}#flipX";
+        if (Cache.TryGetValue(key, out var b)) return b;
+        b = (Bitmap)Img(name, dpi).Clone();
+        b.RotateFlip(RotateFlipType.RotateNoneFlipX);
         Cache[key] = b;
         return b;
     }
@@ -117,8 +130,12 @@ public static class Theme
 
     public static Font UiFont(int dpi, bool bold = false)
     {
-        // 360 的 font size=12 是像素，换算成 9pt；这里按像素建字体，避免再次受 DPI 影响
-        return new Font("Microsoft YaHei UI", S(12, dpi), bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+        // 360 的 font size=12 是像素，换算成 9pt；按 (dpi, bold) 缓存单例，避免重绘和菜单泄漏 GDI 句柄。调用方不要 Dispose。
+        var key = (dpi, bold);
+        if (FontCache.TryGetValue(key, out var f)) return f;
+        f = new Font("Microsoft YaHei UI", S(12, dpi), bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+        FontCache[key] = f;
+        return f;
     }
 }
 

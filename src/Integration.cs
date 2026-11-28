@@ -31,6 +31,15 @@ public static class Integration
         return (k?.GetValue("") as string)?.Contains("ReFileBrowser.exe", StringComparison.OrdinalIgnoreCase) == true;
     }
 
+    /// <summary>当前进程就是已接管的 ReFileBrowser.exe 时，补齐 HKCU 动词（无需管理员权限，升级后自动生效）。</summary>
+    public static void EnsureUserVerbs()
+    {
+        using var k = Registry.LocalMachine.OpenSubKey(HklmCmd);
+        string cur = k?.GetValue("") as string;
+        if (string.IsNullOrEmpty(cur) || !cur.Contains(Exe, StringComparison.OrdinalIgnoreCase)) return;
+        RegisterVerbs();
+    }
+
     public static void RunElevated(string arg)
     {
         try
@@ -77,13 +86,16 @@ public static class Integration
         return 0;
     }
 
-    // 别的程序用 ShellExecute("open"/"explore", 文件夹) 打开时不看默认动作，而是直接找这两个动词。
-    // 文件夹的关联链是 Directory/Drive 先于 Folder，所以在 HKCU 的 Directory、Drive 下定义就能盖过系统的 Folder\shell\open。
-    // 只动文件系统文件夹和盘符，控制面板这类虚拟文件夹仍由系统打开。
+    // 别的程序用 ShellExecute("open"/"explore"/"opennewwindow"/"opennewprocess", 文件夹) 打开时不看默认动作，而是直接找对应动词。
+    // 文件夹的关联链是 Directory/Drive/LibraryFolder 先于 Folder，所以在 HKCU 下定义就能盖过系统的 Folder\shell\*（含 DelegateExecute）。
+    // 只动文件系统文件夹、盘符和库，控制面板这类虚拟文件夹仍由系统打开。
     private static readonly string[] VerbKeys =
     {
         @"Software\Classes\Directory\shell\open", @"Software\Classes\Directory\shell\explore",
+        @"Software\Classes\Directory\shell\opennewwindow", @"Software\Classes\Directory\shell\opennewprocess",
         @"Software\Classes\Drive\shell\open", @"Software\Classes\Drive\shell\explore",
+        @"Software\Classes\Drive\shell\opennewwindow", @"Software\Classes\Drive\shell\opennewprocess",
+        @"Software\Classes\LibraryFolder\shell\open", @"Software\Classes\LibraryFolder\shell\explore",
     };
 
     private static void RegisterVerbs()
@@ -91,11 +103,15 @@ public static class Integration
         foreach (var path in VerbKeys)
         {
             using var verb = Registry.CurrentUser.CreateSubKey(path);
-            verb.SetValue("", path.EndsWith("explore") ? "浏览(&X)" : "打开(&O)");
+            if (path.EndsWith("explore")) verb.SetValue("", "浏览(&X)");
+            else if (path.EndsWith("opennewwindow")) verb.SetValue("", "在新窗口中打开(&E)");
+            else if (path.EndsWith("opennewprocess")) verb.SetValue("", "在新进程中打开");
+            else verb.SetValue("", "打开(&O)");
             verb.SetValue("ReFileBrowser", "1"); // 标记：恢复时只删带标记的键
             verb.SetValue("MultiSelectModel", "Document");
             using var cmd = verb.CreateSubKey("command");
             cmd.SetValue("", $"\"{Exe}\" \"%1\"");
+            cmd.DeleteValue("DelegateExecute", false);
         }
     }
 
@@ -150,6 +166,56 @@ public static class Integration
         using var k = Registry.CurrentUser.CreateSubKey(RunKey);
         if (on) k.SetValue(VerbName, $"\"{Exe}\" --background");
         else k.DeleteValue(VerbName, false);
+    }
+
+    /// <summary>接管链路自检（HKLM Win+E / HKCU 文件夹动词 / Windhawk Mod）。</summary>
+    public static string GetTakeoverReport()
+    {
+        var sb = new StringBuilder();
+        using (var k = Registry.LocalMachine.OpenSubKey(HklmCmd))
+        {
+            string v = k?.GetValue("") as string;
+            bool ok = !string.IsNullOrEmpty(v) && v.Contains(Exe, StringComparison.OrdinalIgnoreCase);
+            sb.AppendLine($"[{(ok ? "正常" : "异常")}] Win+E (HKLM opennewwindow): {(string.IsNullOrEmpty(v) ? "未接管" : v)}");
+        }
+        using (var k = Registry.CurrentUser.OpenSubKey(HkcuShell))
+        {
+            string v = k?.GetValue("") as string;
+            bool ok = string.Equals(v, VerbName, StringComparison.OrdinalIgnoreCase);
+            sb.AppendLine($"[{(ok ? "正常" : "异常")}] 默认文件夹动作 (HKCU Folder\\shell): {(string.IsNullOrEmpty(v) ? "未接管" : v)}");
+        }
+        int verbOk = 0;
+        foreach (var path in VerbKeys)
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(path + @"\command");
+            string v = k?.GetValue("") as string;
+            if (!string.IsNullOrEmpty(v) && v.Contains(Exe, StringComparison.OrdinalIgnoreCase)) verbOk++;
+        }
+        sb.AppendLine($"[{(verbOk == VerbKeys.Length ? "正常" : "异常")}] HKCU 显式动词 (Directory/Drive/Library): {verbOk}/{VerbKeys.Length}");
+
+        string modIni = FindWindhawkModIni();
+        if (modIni == null)
+            sb.AppendLine("[未找到] Windhawk 重定向 Mod (refilebrowser-explorer-redirect)");
+        else
+        {
+            string text = File.ReadAllText(modIni);
+            bool enabled = !text.Contains("Disabled=1", StringComparison.OrdinalIgnoreCase);
+            string ver = "";
+            foreach (var line in text.Split('\n'))
+                if (line.StartsWith("Version=", StringComparison.OrdinalIgnoreCase)) ver = line[8..].Trim();
+            sb.AppendLine($"[{(enabled ? "正常" : "已禁用")}] Windhawk Mod v{ver} ({modIni})");
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string FindWindhawkModIni()
+    {
+        foreach (var root in new[] { @"E:\App\Windhawk", @"C:\ProgramData\Windhawk" })
+        {
+            string p = Path.Combine(root, @"AppData\Engine\Mods\refilebrowser-explorer-redirect.ini");
+            if (File.Exists(p)) return p;
+        }
+        return null;
     }
 
     public static void CreateDesktopShortcut()

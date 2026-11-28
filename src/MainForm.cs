@@ -23,9 +23,28 @@ public sealed partial class MainForm : Form
     public List<BrowserHost> Tabs => _title.Tabs;
     public BrowserHost Active => _title.Selected >= 0 && _title.Selected < Tabs.Count ? Tabs[_title.Selected] : null;
 
-    /// <summary>预建窗口（已显示但被 cloak）：不抢焦点。</summary>
-    public bool IsSpare { get; set; }
+    /// <summary>
+    /// 预建窗口（已显示但被 cloak）：不抢焦点，并用工具窗口样式彻底挡在任务栏外。
+    /// 只靠 ITaskbarList.DeleteTab 不够：任务栏之后会把带 WS_EX_APPWINDOW 的窗口加回来，
+    /// 点任务栏图标就激活这个看不见的窗口，表现为「点不出来」。
+    /// </summary>
+    public bool IsSpare
+    {
+        get => _isSpare;
+        set { _isSpare = value; if (IsHandleCreated) UpdateStyles(); }
+    }
+    private bool _isSpare;
     protected override bool ShowWithoutActivation => IsSpare;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            if (_isSpare) cp.ExStyle = (int)((cp.ExStyle | Win32.WS_EX_TOOLWINDOW) & ~Win32.WS_EX_APPWINDOW);
+            return cp;
+        }
+    }
 
     public MainForm(Pidl start) : this()
     {
@@ -90,6 +109,7 @@ public sealed partial class MainForm : Form
     {
         base.OnDpiChanged(e);
         ApplyDpiSizes();
+        _title.TopResizeBand = FrameY();
     }
 
     /// <summary>按上次的窗口大小，放在鼠标所在显示器的中央。</summary>
@@ -98,6 +118,7 @@ public sealed partial class MainForm : Form
         var wa = Win32.WorkAreaAtCursor();
         int w = Math.Min(Store.GetInt("WindowWidth", 2440), wa.Width);
         int h = Math.Min(Store.GetInt("WindowHeight", 1537), wa.Height);
+        if (WindowState == FormWindowState.Maximized) WindowState = FormWindowState.Normal;
         Bounds = new Rectangle(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h);
         if (Store.GetBool("Maximized", false)) WindowState = FormWindowState.Maximized;
     }
@@ -139,26 +160,42 @@ public sealed partial class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (WindowState == FormWindowState.Normal)
+        FlushWheelSave();
+        if (!IsSpare)
         {
-            Store.Set("WindowWidth", Width);
-            Store.Set("WindowHeight", Height);
+            if (WindowState == FormWindowState.Normal)
+            {
+                Store.Set("WindowWidth", Width);
+                Store.Set("WindowHeight", Height);
+            }
+            if (WindowState != FormWindowState.Minimized) Store.Set("Maximized", WindowState == FormWindowState.Maximized);
+            Store.SaveSettings();
+            if (AppHost.Instance.Windows.Count <= 1 && Tabs.Count > 0)
+            {
+                var paths = Tabs.Where(t => !t.IsDisposed && t.Current != null).Select(t => t.Current.ParsingName);
+                Store.SaveSession(paths);
+            }
         }
-        if (WindowState != FormWindowState.Minimized) Store.Set("Maximized", WindowState == FormWindowState.Maximized);
-        Store.SaveSettings();
         base.OnFormClosing(e);
         if (e.Cancel) return;
         IsClosing = true;
         _uiTimer.Stop();
         // 这里窗口句柄还在，足够让 ExplorerBrowser 正常拆除；等到 FormClosed 时子窗口已经被销毁了
-        foreach (var t in Tabs.ToList()) { t.Navigated -= OnTabNavigated; t.NavigationPending -= OnTabNavigationPending; t.HandedOff -= OnTabHandedOff; t.Dispose(); }
+        foreach (var t in Tabs.ToList())
+        {
+            if (!IsSpare) t.SaveViewIfChanged();
+            t.Navigated -= OnTabNavigated; t.NavigationPending -= OnTabNavigationPending; t.HandedOff -= OnTabHandedOff;
+            t.Dispose();
+        }
         Tabs.Clear();
+        Store.Flush();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _uiTimer.Dispose();
         _wheelTimer?.Dispose();
+        _wheelSaveTimer?.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -259,7 +296,6 @@ public sealed partial class MainForm : Form
         _title.TabMoved += (from, to) =>
         {
             var t = Tabs[from]; Tabs.RemoveAt(from); Tabs.Insert(to, t);
-            _title.Selected = Tabs.IndexOf(Active == t ? t : Active);
             _title.Selected = to;
             _title.RefreshTabs();
         };
@@ -445,12 +481,19 @@ public sealed partial class MainForm : Form
     {
         if (Tabs.Count != 1) return null;
         var p = Cursor.Position;
+        var candidates = new Dictionary<IntPtr, MainForm>();
         foreach (var w in AppHost.Instance.Windows)
         {
-            if (w == this || w.IsDisposed || !w.Visible || w.WindowState == FormWindowState.Minimized) continue;
-            if (w._title.RectangleToScreen(w._title.ClientRectangle).Contains(p)) return w;
+            if (w == this || w.IsDisposed || !w.Visible || w.WindowState == FormWindowState.Minimized || !w.IsHandleCreated) continue;
+            if (w._title.RectangleToScreen(w._title.ClientRectangle).Contains(p))
+                candidates[w.Handle] = w;
         }
-        return null;
+        if (candidates.Count == 0) return null;
+        if (candidates.Count == 1) return candidates.Values.First();
+        // 按实际 Z 序从顶层往下找，避免重叠窗口时并进被遮挡的底层窗口
+        for (IntPtr h = Win32.GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = Win32.GetWindow(h, Win32.GW_HWNDNEXT))
+            if (candidates.TryGetValue(h, out var top)) return top;
+        return candidates.Values.First();
     }
 
 
@@ -461,6 +504,7 @@ public sealed partial class MainForm : Form
     public void SelectTab(int i)
     {
         if (i < 0 || i >= Tabs.Count) return;
+        FlushWheelSave();
         var target = Tabs[i];
         _title.Selected = i;
         if (_shownTab != null && _shownTab != target && !_shownTab.IsDisposed) _shownTab.SaveViewIfChanged();
@@ -480,15 +524,20 @@ public sealed partial class MainForm : Form
     public void CloseTab(int i)
     {
         if (IsClosing || i < 0 || i >= Tabs.Count) return;
+        FlushWheelSave();
         var t = Tabs[i];
+        t.SaveViewIfChanged();
         if (t.Current != null) _closedTabs.Push(t.Current.ParsingName);
         t.Navigated -= OnTabNavigated;
         t.NavigationPending -= OnTabNavigationPending; t.HandedOff -= OnTabHandedOff;
         Tabs.RemoveAt(i);
         if (Tabs.Count == 0)
         {
+            if (!IsSpare && AppHost.Instance.Windows.Count <= 1 && t.Current != null)
+                Store.SaveSession(new[] { t.Current.ParsingName });
             // 先拆 ExplorerBrowser 再关窗口：父窗口句柄先没了的话，Destroy 会等它的后台线程超时，卡住很久
             IsClosing = true;
+            _shownTab = null;
             Hide();
             BeginInvoke(() => { t.Dispose(); Close(); });
             return;
@@ -555,6 +604,7 @@ public sealed partial class MainForm : Form
         if (a == null) return;
         Text = string.IsNullOrEmpty(a.Title) ? "ReFileBrowser" : a.Title;
         if (a.Current != null) _nav.SetState(a.Current, a.CanGoBack, a.CanGoForward, a.CanGoUp);
+        if (!_nav.SearchFocused) _nav.SearchText = a.SearchQuery ?? "";
         UpdateCommandStates();
     }
 
@@ -563,6 +613,15 @@ public sealed partial class MainForm : Form
     /// <summary>由 AppHost 的全局消息过滤器调用；返回 true 表示已处理。</summary>
     public bool PreFilter(ref Message m)
     {
+        if (m.Msg == Win32.WM_LBUTTONDOWN || m.Msg == Win32.WM_RBUTTONDOWN)
+        {
+            // Win10/11 的列头画在 DirectUIHWND 里（没有独立 SysHeader32 句柄），
+            // 文件视图区或状态栏（含右下角视图快捷按钮）内的点击都视为用户主动操作；排除左侧导航树。
+            if (IsInFileViewOrStatusBar(m.HWnd))
+                Active?.NoteUserViewGesture();
+            return false;
+        }
+
         if (m.Msg == Win32.WM_XBUTTONUP)
         {
             int btn = (int)((m.WParam.ToInt64() >> 16) & 0xFFFF);
@@ -624,12 +683,24 @@ public sealed partial class MainForm : Form
         return false;
     }
 
+    /// <summary>是否在当前标签的 ExplorerBrowser 内部（含文件列表与状态栏视图快捷按钮，排除左侧导航树）。</summary>
+    private bool IsInFileViewOrStatusBar(IntPtr hwnd)
+    {
+        var a = Active;
+        if (a == null || !a.IsHandleCreated || (hwnd != a.Handle && !Win32.IsChild(a.Handle, hwnd))) return false;
+        for (IntPtr h = hwnd; h != IntPtr.Zero && h != a.Handle; h = Win32.GetAncestor(h, 1 /* GA_PARENT */))
+            if (Win32.ClassOf(h) == "SysTreeView32") return false;
+        return true;
+    }
+
     // 快速滚动时不能每格都同步切换视图：每次切换都会重新排版，滚轮消息堆积时 WM_PAINT 一直轮不到，
     // 界面就只剩滚动条在变。这里只记下目标档位，由定时器最多 60 次/秒应用最新的一档并立即重绘。
     private int _wheelTarget = -1;
     private int _wheelApplied = -1;
     private long _wheelLastTick;
     private System.Windows.Forms.Timer _wheelTimer;
+    private System.Windows.Forms.Timer _wheelSaveTimer;
+    private BrowserHost _wheelSaveHost;
 
     private void QueueViewStep(int dir)
     {
@@ -691,7 +762,28 @@ public sealed partial class MainForm : Form
         finally { Marshal.ReleaseComObject(fv); }
         Win32.RedrawWindow(a.Handle, IntPtr.Zero, IntPtr.Zero,
             Win32.RDW_INVALIDATE | Win32.RDW_ALLCHILDREN | Win32.RDW_UPDATENOW);
-        a.SaveView(userChange: true); // 立即记住这个文件夹的查看方式
+        a.NoteUserViewGesture();
+        ScheduleWheelSave(a); // 滚轮停下后再落盘，避免 60 次/秒反复写注册表和 views.txt
+    }
+
+    private void ScheduleWheelSave(BrowserHost host)
+    {
+        _wheelSaveHost = host;
+        if (_wheelSaveTimer == null)
+        {
+            _wheelSaveTimer = new System.Windows.Forms.Timer { Interval = 300 };
+            _wheelSaveTimer.Tick += (_, _) => FlushWheelSave();
+        }
+        _wheelSaveTimer.Stop();
+        _wheelSaveTimer.Start();
+    }
+
+    private void FlushWheelSave()
+    {
+        _wheelSaveTimer?.Stop();
+        var host = _wheelSaveHost;
+        _wheelSaveHost = null;
+        if (host != null && !host.IsDisposed) host.SaveView(userChange: true);
     }
 
     private bool HandleShortcut(Keys key)
